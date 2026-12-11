@@ -39,8 +39,11 @@ from .parsers import (
     parse_info,
     parse_pwr,
     parse_recommended_currents,
+    parse_system_pwr,
+    parse_unit,
     record_count,
     record_indices,
+    slice_cells,
 )
 from .profiles import monitoring_profile
 from .protocol import ConsoleSession, Response
@@ -583,8 +586,14 @@ class BatteryClient(ReadOnlyCommands):
                 self.module,
             )
             local = None
+            tower = None
             summaries = []
-            if self.module is not None or self.monitoring_mode != "parallel":
+            if profile.module_table == "unit":
+                # A high-voltage tower answers `pwr` with one summary row and
+                # `unit` with the module table; `getpwr` takes no module argument.
+                summaries = self._parse(parse_unit, read("unit"), command="unit")
+                tower = self._parse(parse_getpwr, read("getpwr"), command="getpwr")
+            elif self.module is not None or self.monitoring_mode != "parallel":
                 command = f"getpwr {self.module}" if self.module else "getpwr"
                 local = self._parse(
                     parse_getpwr,
@@ -593,33 +602,36 @@ class BatteryClient(ReadOnlyCommands):
                     address=self.module,
                     profile=profile,
                 )
-            if self.module is not None:
-                if profile.pwr_extension:
-                    text = read(f"pwr {self.module}", optional=True)
+            if profile.module_table != "unit":
+                if self.module is not None:
+                    if profile.pwr_extension:
+                        text = read(f"pwr {self.module}", optional=True)
+                        if text is not None:
+                            summaries = self._parse(
+                                parse_pwr,
+                                text,
+                                command=f"pwr {self.module}" if self.module else "pwr",
+                            )
+                            if len(summaries) != 1 or summaries[0].address != self.module:
+                                raise ProtocolError(
+                                    "Addressed pwr returned another module", response=text
+                                )
+                    summaries = summaries or [ModuleReading(address=self.module)]
+                elif self.monitoring_mode == "parallel":
+                    summaries = self._parse(parse_pwr, read("pwr"), command="pwr")
+                elif self.monitoring_mode == "auto" or profile.pwr_extension:
+                    text = read("pwr", optional=True)
                     if text is not None:
                         summaries = self._parse(
                             parse_pwr, text, command=f"pwr {self.module}" if self.module else "pwr"
                         )
-                        if len(summaries) != 1 or summaries[0].address != self.module:
+                    if self.monitoring_mode == "single" and len(summaries) > 1:
+                        address = self._identity.address if self._identity else None
+                        summaries = [m for m in summaries if m.address == address]
+                        if not summaries:
                             raise ProtocolError(
-                                "Addressed pwr returned another module", response=text
+                                "Cannot identify local module in pwr table", response=text
                             )
-                summaries = summaries or [ModuleReading(address=self.module)]
-            elif self.monitoring_mode == "parallel":
-                summaries = self._parse(parse_pwr, read("pwr"), command="pwr")
-            elif self.monitoring_mode == "auto" or profile.pwr_extension:
-                text = read("pwr", optional=True)
-                if text is not None:
-                    summaries = self._parse(
-                        parse_pwr, text, command=f"pwr {self.module}" if self.module else "pwr"
-                    )
-                if self.monitoring_mode == "single" and len(summaries) > 1:
-                    address = self._identity.address if self._identity else None
-                    summaries = [m for m in summaries if m.address == address]
-                    if not summaries:
-                        raise ProtocolError(
-                            "Cannot identify local module in pwr table", response=text
-                        )
             if not summaries:
                 summaries = [
                     ModuleReading(address=self._identity.address if self._identity else None)
@@ -630,23 +642,30 @@ class BatteryClient(ReadOnlyCommands):
                     "pwr returned ambiguous module addresses", response=raw.get("pwr", "")
                 )
             detailed = []
+            cell_offset = 0
             for summary in summaries:
-                addressed = (
-                    self.module is not None
-                    or len(summaries) > 1
-                    or self.monitoring_mode == "parallel"
-                )
-                if addressed and self.module is None:
-                    command = f"getpwr {summary.address}"
-                    detail = self._parse(
-                        parse_getpwr,
-                        read(command),
-                        command=command,
-                        address=summary.address,
-                        profile=profile,
-                    )
+                addressed = False
+                if profile.module_table == "unit":
+                    per_module = profile.cells_per_module or 0
+                    detail = slice_cells(tower, cell_offset, per_module)
+                    cell_offset += per_module
                 else:
-                    detail = replace(local, address=summary.address)
+                    addressed = (
+                        self.module is not None
+                        or len(summaries) > 1
+                        or self.monitoring_mode == "parallel"
+                    )
+                    if addressed and self.module is None:
+                        command = f"getpwr {summary.address}"
+                        detail = self._parse(
+                            parse_getpwr,
+                            read(command),
+                            command=command,
+                            address=summary.address,
+                            profile=profile,
+                        )
+                    else:
+                        detail = replace(local, address=summary.address)
                 # Detail readings take precedence, while summary-only extensions survive.
                 updates = {
                     f.name: getattr(detail, f.name)
@@ -672,6 +691,9 @@ class BatteryClient(ReadOnlyCommands):
                         }.values()
                     ),
                 )
+                if profile.module_table == "unit":
+                    detailed.append(module)
+                    continue
                 if (
                     addressed
                     and profile.addressed_pwrsys
@@ -704,14 +726,25 @@ class BatteryClient(ReadOnlyCommands):
                     )
             currents = [m.current_a for m in detailed]
             voltages = [m.voltage_v for m in detailed]
-            system = SystemReading(
-                current_a=sum(currents) if all(v is not None for v in currents) else None,
-                voltage_v=sum(voltages) / len(voltages)
-                if all(v is not None for v in voltages)
-                else None,
-                recommended_charge_a=charge,
-                recommended_discharge_a=discharge,
-            )
+            if profile.module_table == "unit":
+                # Modules of a tower are in series: sum currents or average
+                # voltages would be meaningless, so read the summary row.
+                system = self._parse(parse_system_pwr, read("pwr"), command="pwr")
+                if charge is not None or discharge is not None:
+                    system = replace(
+                        system,
+                        recommended_charge_a=charge,
+                        recommended_discharge_a=discharge,
+                    )
+            else:
+                system = SystemReading(
+                    current_a=sum(currents) if all(v is not None for v in currents) else None,
+                    voltage_v=sum(voltages) / len(voltages)
+                    if all(v is not None for v in voltages)
+                    else None,
+                    recommended_charge_a=charge,
+                    recommended_discharge_a=discharge,
+                )
             return Snapshot(datetime.now(timezone.utc).isoformat(), detailed, raw, system)
 
     def watch(self, *, interval: float = 5, count: int | None = None) -> Iterator[Snapshot]:

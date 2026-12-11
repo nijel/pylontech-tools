@@ -56,10 +56,20 @@ in a present module still fails validation.
 
 The first monitoring call reads identity to select a bundled native profile. ``--profile`` (or
 the library’s ``profile=``) overrides this selection and skips that identity query. Profiles
-cover ``generic``, ``US3000C``, ``UP2500``, ``2500LFP2``, ``US2K``, and ``Forcel_C``; unknown
-device names use ``generic``. Profiles encode reviewed monitoring layouts and extension
-enablement/addressing from the original XML, including older trailer placement. They do not load
-executable scripts or arbitrary XML regexes. Disabled ``tsoh`` queries remain disabled.
+cover ``generic``, ``US3000C``, ``UP2500``, ``2500LFP2``, ``US2K``, ``Forcel_C`` and
+``PowerCubeHV``; unknown device names use ``generic``. Profiles encode reviewed monitoring
+layouts and extension enablement/addressing from the original XML, including older trailer
+placement. They do not load executable scripts or arbitrary XML regexes. Disabled ``tsoh``
+queries remain disabled.
+
+High-voltage towers — a CMU management unit (SC0500 or SC1000) in front of H48050/H48074
+modules — report the device name ``CMU_A`` or ``CMU_B`` and select ``PowerCubeHV``
+automatically. A tower does not answer like a rack: ``pwr`` returns one aggregate summary row
+instead of a module table, ``unit`` lists the modules, and a single unaddressed ``getpwr``
+returns every cell in the stack while an addressed ``getpwr`` is rejected. The snapshot builds
+the modules from ``unit``, slices the contiguous cell blocks out of that one reply, renumbers
+cells per module, and recomputes their extrema. Modules of a tower are in series, so the
+``system`` summary is read from the tower ``pwr`` row instead of summed module currents.
 
 Snapshots include cell voltage/temperature extrema and their zero-based indices, and a
 ``system`` summary with total current, average module voltage and available system recommended

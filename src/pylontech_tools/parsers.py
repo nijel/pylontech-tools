@@ -5,7 +5,7 @@ import re
 from dataclasses import replace
 
 from .errors import ProtocolError
-from .models import Alarm, CellReading, DeviceInfo, ModuleReading
+from .models import Alarm, CellReading, DeviceInfo, ModuleReading, SystemReading
 from .profiles import MonitoringProfile
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,18 @@ ERROR_BITS = [
     "Chg MOS Fail",
     "DSG MOS Fail",
 ]
+
+# High-voltage towers: `unit` lists modules, `pwr` returns one summary row, and
+# `getpwr` takes no module argument. Values stay in their native milli-units.
+UNIT_HEADER = re.compile(r"^\s*Index\s+Volt\b", re.IGNORECASE)
+UNIT_ROW = re.compile(
+    r"^\s*(?P<index>\d+)\s+(?P<volt>-?\d+)\s+(?P<curr>-?\d+)\s+(?P<tempr>-?\d+)\s+"
+    r"(?P<tlow>-?\d+)\s+(?P<thigh>-?\d+)\s+(?P<vlow>-?\d+)\s+(?P<vhigh>-?\d+)\s+"
+    r"(?P<base>\S+)\s+(?P<volt_st>\S+)\s+(?P<temp_st>\S+)\s+"
+    r"(?P<soc>-?\d+)%\s+(?P<cap>-?\d+)\s*mAH\b",
+    re.IGNORECASE,
+)
+PWR_SUMMARY_HEADER = re.compile(r"^\s*(?:Header\s+)?Volt\s+Curr\b", re.IGNORECASE)
 
 
 def key_values(text: str) -> dict[str, str]:
@@ -202,6 +214,68 @@ def parse_pwr(text: str) -> list[ModuleReading]:
     return modules
 
 
+def parse_unit(text: str) -> list[ModuleReading]:
+    """Parse the high-voltage `unit` module table (one row per H48050/H48074).
+
+    A tower's module table is not a `pwr` rack table: `pwr` answers with a single
+    aggregate summary and `unit` lists the modules. Column labels are retained so
+    firmware-specific extras survive in ``raw``.
+    """
+    if not any(UNIT_HEADER.match(line) for line in text.splitlines()):
+        raise ProtocolError("unit response has no recognizable module header", response=text)
+    modules = []
+    for line in text.splitlines():
+        match = UNIT_ROW.match(line)
+        if not match:
+            continue
+        values = match.groupdict()
+        states = {
+            "Base.St": values["base"],
+            "Volt.St": values["volt_st"],
+            "Temp.St": values["temp_st"],
+        }
+        modules.append(
+            ModuleReading(
+                address=int(values["index"]),
+                voltage_v=int(values["volt"]) / 1000,
+                current_a=int(values["curr"]) / 1000,
+                temperature_c=int(values["tempr"]) / 1000,
+                soc_pct=float(values["soc"]),
+                capacity_ah=int(values["cap"]) / 1000,
+                min_cell_voltage_v=int(values["vlow"]) / 1000,
+                max_cell_voltage_v=int(values["vhigh"]) / 1000,
+                min_cell_temperature_c=int(values["tlow"]) / 1000,
+                max_cell_temperature_c=int(values["thigh"]) / 1000,
+                states=states,
+                alarms=_alarms(states, "module"),
+                raw=values,
+            )
+        )
+    if not modules:
+        raise ProtocolError("unit response has no recognizable module rows", response=text)
+    logger.debug("Parsed unit module_count=%d", len(modules))
+    return modules
+
+
+def parse_system_pwr(text: str) -> SystemReading:
+    """Read the tower summary row that high-voltage `pwr` returns instead of a table."""
+    header = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if PWR_SUMMARY_HEADER.match(stripped):
+            header = stripped.split()
+            if header[0].lower() == "header":
+                header = header[1:]
+            continue
+        if header and re.match(r"^-?\d+\s", stripped):
+            row = dict(zip(header, stripped.split()))
+            voltage = number(row.get("Volt"), 1000)
+            if voltage is None:
+                continue
+            return SystemReading(voltage_v=voltage, current_a=number(row.get("Curr"), 1000))
+    raise ProtocolError("pwr response has no recognizable system summary", response=text)
+
+
 def parse_getpwr(
     text: str, *, address: int | None = None, profile: MonitoringProfile | None = None
 ) -> ModuleReading:
@@ -305,6 +379,29 @@ def parse_getpwr(
                 extrema[f"{prefix}_cell_{field}"] = getattr(cell, field)
                 extrema[f"{prefix}_cell_{suffix}_index"] = cell.index
     return replace(module, cells=cells, alarms=alarms, **extrema)
+
+
+def slice_cells(module: ModuleReading | None, start: int, count: int) -> ModuleReading:
+    """Take one module's cell block out of a tower-wide `getpwr` reading.
+
+    High-voltage towers answer `getpwr` once for the whole stack, so the per-module
+    cells are contiguous slices. Cells are renumbered per module and extrema are
+    recomputed over the slice rather than inherited from the tower.
+    """
+    cells = []
+    if module is not None and count > 0:
+        for cell in module.cells[start : start + count]:
+            cells.append(replace(cell, index=len(cells)))
+    extrema = {}
+    for field, suffix in (("voltage_v", "voltage"), ("temperature_c", "temperature")):
+        available = [c for c in cells if getattr(c, field) is not None]
+        for prefix, select in (("min", min), ("max", max)):
+            if available:
+                cell = select(available, key=lambda c: getattr(c, field))
+                extrema[f"{prefix}_cell_{field}"] = getattr(cell, field)
+                extrema[f"{prefix}_cell_{suffix}_index"] = cell.index
+    alarms = [alarm for cell in cells for alarm in _alarms(cell.states, "cell", cell.index)]
+    return ModuleReading(cells=cells, alarms=alarms, raw={}, **extrema)
 
 
 def recommended_currents(text: str, *, system: bool = False) -> tuple[float | None, float | None]:

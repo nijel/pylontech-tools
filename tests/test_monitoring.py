@@ -2,7 +2,15 @@ import pytest
 from conftest import ScriptedSession
 
 from pylontech_tools import BatteryClient, ProtocolError, UnsupportedCommand
-from pylontech_tools.parsers import parse_getpwr, parse_info, parse_pwr
+from pylontech_tools.parsers import (
+    parse_getpwr,
+    parse_info,
+    parse_pwr,
+    parse_system_pwr,
+    parse_unit,
+    slice_cells,
+)
+from pylontech_tools.profiles import monitoring_profile
 from pylontech_tools.protocol import Response
 
 PWR = (
@@ -343,3 +351,101 @@ def test_sparse_snapshot_never_queries_absent_slots_and_retains_raw_table(mode):
     assert snapshot.system.current_a == -4
     assert snapshot.system.voltage_v == 50
     assert not session.exchanges
+
+
+# Constructed high-voltage tower: four modules of fifteen cells, invented values.
+# A tower answers `pwr` with one summary row, `unit` with the module table, and a
+# single unaddressed `getpwr` with every cell in the stack.
+HV_UNIT = (
+    "unit\n\r@\r\nAverageTempr: 20000\r\n"
+    "Index  Volt   Curr   Tempr  BTlow  BThigh BVlow  BVhigh Base.St  Volt.St  Temp.St  "
+    "CoulombAH                CoulombWH               Time\r\n"
+    "1      50100  -1000  20000  20000  21000  3100   3110   Charge  Normal  Normal  "
+    "50%  25000 mAH  50%  1250 WH 00-01-01 00:00:00\r\n"
+    "2      50120  -1000  20000  20000  21000  3105   3115   Charge  Normal  Normal  "
+    "50%  25000 mAH  50%  1250 WH 00-01-01 00:00:00\r\n"
+    "3      50140  -1000  21000  21000  22000  3110   3200   Charge  Normal  Normal  "
+    "50%  25000 mAH  50%  1250 WH 00-01-01 00:00:00\r\n"
+    "4      50110  -1000  20000  20000  21000  3102   3112   Charge  Normal  Normal  "
+    "50%  25000 mAH  50%  1250 WH 00-01-01 00:00:00\r\n"
+    "Command completed successfully\r\n\r$$\r\n\rpylon>"
+)
+
+HV_PWR = (
+    "pwr\n\r@\r\nAverageTempr   : 20000\r\nDC Volt        : 200460\r\n"
+    "Bat Volt       : 200480\r\n\r\n"
+    "Volt   Curr   Tempr  BTlow  BThigh BVlow  BVhigh UTlow  UThigh UVlow  UVhigh  "
+    "Base.St  Volt.St  Curr.St  Temp.St  CoulombAH  CoulombWH  Time\r\n"
+    "200460 -1000  20000  20000  21000  3100   3200   20000  21000  50100  50140  "
+    "Charge  Normal  Normal  Normal  50%  25000 mAH  50%  1250 WH 00-01-01 00:00:00\r\n"
+    "Command completed successfully\r\n\r$$\r\n\rpylon>"
+)
+
+# Module 3 carries one cell clearly above its neighbours.
+HV_CELLS = [3100] * 30 + [3110] * 14 + [3200] + [3102] * 15
+
+
+def tower_getpwr(cells):
+    header = "200460# -1000# 20000# 25000# Charge# Normal# Normal# Normal#\r\n"
+    body = "".join(f"{value}# 20000# Normal# Normal#\r\n" for value in cells)
+    return f"getpwr\n\r@\r\n{header}{body}Command completed successfully\r\n\r$$\r\n\rpylon>"
+
+
+def test_unit_parses_tower_modules():
+    modules = parse_unit(HV_UNIT)
+    assert [module.address for module in modules] == [1, 2, 3, 4]
+    assert modules[2].voltage_v == 50.14
+    assert modules[2].current_a == -1
+    assert modules[2].soc_pct == 50
+    assert modules[2].capacity_ah == 25
+    assert modules[2].min_cell_voltage_v == 3.11
+    assert modules[2].max_cell_voltage_v == 3.2
+    assert modules[0].states == {"Base.St": "Charge", "Volt.St": "Normal", "Temp.St": "Normal"}
+    assert not modules[0].alarms
+
+
+def test_unit_rejects_unrecognised_table():
+    with pytest.raises(ProtocolError):
+        parse_unit("not a unit table")
+    with pytest.raises(ProtocolError):
+        parse_unit("Index  Volt\nnothing here")
+    with pytest.raises(ProtocolError):
+        parse_system_pwr("not a summary")
+
+
+def test_tower_snapshot_splits_cells_per_module():
+    session = ScriptedSession(
+        [
+            ("unit", Response(HV_UNIT, "prompt")),
+            ("getpwr", Response(tower_getpwr(HV_CELLS), "prompt")),
+            ("pwr", Response(HV_PWR, "prompt")),
+        ]
+    )
+    snapshot = BatteryClient(session=session, profile="PowerCubeHV").snapshot()
+    assert [module.address for module in snapshot.modules] == [1, 2, 3, 4]
+    assert [len(module.cells) for module in snapshot.modules] == [15, 15, 15, 15]
+    # Module 3 keeps only its own cells, so the tower-wide outlier stays local.
+    assert snapshot.modules[2].max_cell_voltage_v == 3.2
+    assert snapshot.modules[2].max_cell_voltage_index == 14
+    assert snapshot.modules[0].max_cell_voltage_v == 3.1
+    assert [cell.index for cell in snapshot.modules[2].cells] == list(range(15))
+    # Series stack: the summary row is authoritative, not summed currents.
+    assert snapshot.system.voltage_v == 200.46
+    assert snapshot.system.current_a == -1
+    assert "getpwr 1" not in snapshot.raw_responses
+    assert not session.exchanges
+
+
+def test_tower_snapshot_uses_unit_forthe_module_table_only():
+    assert monitoring_profile("CMU_A").name == "PowerCubeHV"
+    assert monitoring_profile("CMU_A").module_table == "unit"
+    assert monitoring_profile("US3000C").module_table == "pwr"
+    assert monitoring_profile("generic").cells_per_module is None
+
+
+def test_slice_cells_beyond_reply_yields_no_cells():
+    tower = parse_getpwr(tower_getpwr(HV_CELLS))
+    assert len(slice_cells(tower, 45, 15).cells) == 15
+    assert slice_cells(tower, 60, 15).cells == []
+    assert slice_cells(tower, 0, 0).cells == []
+    assert slice_cells(None, 0, 15).cells == []

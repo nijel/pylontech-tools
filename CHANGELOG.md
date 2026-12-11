@@ -3,6 +3,15 @@
 Notable changes to Pylontech Tools are recorded here. Unreleased changes are
 grouped below; dated version sections provide the GitHub release notes.
 
+## [Unreleased]
+
+### Added
+
+- Monitor high-voltage PowerCube towers (a CMU management unit in front of H48050/H48074
+  modules, reported as `CMU_A`/`CMU_B`). Such a tower answers `pwr` with one summary row,
+  lists modules through `unit`, and returns every cell from a single unaddressed `getpwr`.
+  The new `PowerCubeHV` profile is selected automatically; `--profile` still overrides it.
+
 ## [0.2.0] - 2026-10-28
 
 ### Added
